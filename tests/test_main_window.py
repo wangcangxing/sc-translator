@@ -220,3 +220,85 @@ def test_prewarm_ocr_warms_engine_in_background(qapp, tmp_home, monkeypatch):
         time.sleep(0.02)
     assert calls == [1], "预热没有真正调用 OCR 引擎"
     ctrl.shutdown()
+
+
+# ---------------------------------------------------------------- 回话批量 / 设置项同步
+def _wait_idle(qapp, win, timeout: float = 5.0) -> None:
+    """等后台翻译落地：``_busy`` 由 _run_async 同步置起、回调里清零。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        qapp.processEvents()
+        if not win._busy:
+            qapp.processEvents()          # 再泵一轮，让排队的回调真的写入结果区
+            if not win._busy:
+                return
+        time.sleep(0.02)
+    raise AssertionError("后台任务超时未完成")
+
+
+class _FakeReplyClient:
+    """替身：记录回话调用；逐条 translate_reply 一旦被调就是回归。"""
+
+    def __init__(self) -> None:
+        from types import SimpleNamespace
+
+        self.opts = SimpleNamespace(model="fake")
+        self.batch_calls: list[tuple[list[str], str, bool]] = []
+        self.single_calls: list[str] = []
+
+    def translate_reply_batch(self, texts, target_lang="English", spicy=False):
+        self.batch_calls.append((list(texts), target_lang, spicy))
+        return [f"[{target_lang}]{t}" for t in texts]
+
+    def translate_reply(self, text, target_lang="English", spicy=False):
+        self.single_calls.append(text)
+        raise AssertionError("多行回话不该再逐条调用 translate_reply")
+
+
+def test_multiline_reply_uses_single_batch_call(qapp, tmp_home, monkeypatch):
+    """回话多行只发一次批量请求（改前是每行一次 translate_reply）。"""
+    ctrl = _mk_ctrl(qapp, tmp_home)
+    fake = _FakeReplyClient()
+    monkeypatch.setattr(ctrl, "make_client", lambda use_cache=True: fake)
+    win = ctrl.mainwin
+    win._keyline.setText("sk-test")
+    win._out_zh.setPlainText("你好\n再见")
+    win._btn_reply.click()
+    _wait_idle(qapp, win)
+
+    assert len(fake.batch_calls) == 1, fake.batch_calls
+    assert fake.single_calls == [], "不应再逐条请求"
+    texts, target, _spicy = fake.batch_calls[0]
+    assert texts == ["你好", "再见"], texts
+    assert target == win._reply_target.currentText()
+    assert win._result_en.toPlainText() == "[English]你好\n[English]再见"
+    ctrl.shutdown()
+
+
+def test_ocr_prewarm_checkbox_default_on_and_persists(qapp, tmp_home):
+    """OCR 预热勾选：默认开；取消后写设置并落盘。"""
+    from sc_translator.settings import Settings
+
+    ctrl = _mk_ctrl(qapp, tmp_home)
+    win = ctrl.mainwin
+    assert win._ocr_prewarm.isChecked() is True, "预热默认应开启"
+    win._ocr_prewarm.setChecked(False)
+    assert ctrl.settings.ocr_prewarm is False
+    assert Settings().load().ocr_prewarm is False, "预热开关应写进 settings.json"
+    ctrl.shutdown()
+
+
+def test_refresh_overlay_controls_applies_binding_table(qapp, tmp_home):
+    """声明式绑定表：改了设置后调用同步，控件跟着变（不是只有浮窗项）。"""
+    ctrl = _mk_ctrl(qapp, tmp_home)
+    win = ctrl.mainwin
+    ctrl.settings.font_size = 22
+    ctrl.settings.max_entries = 77
+    ctrl.settings.snap_write_main = True
+    ctrl.settings.reply_enabled = True
+    win.refresh_overlay_controls()
+    assert win._ov_font.value() == 22, win._ov_font.value()
+    assert win._ov_max_entries.value() == 77, win._ov_max_entries.value()
+    assert win._snap_write_main.isChecked() is True
+    assert win._ov_reply.isChecked() is True
+    ctrl.shutdown()

@@ -165,6 +165,15 @@ class _FakeClient:
             raise self._fail
         return self._out if self._out is not None else f"[{target_lang}]{text}"
 
+    def translate_reply_batch(self, texts, target_lang="English", spicy=False):
+        """回话已改为一次批量请求（多行只发一次 API）；替身保持同样的可预测返回。"""
+        self.calls.append(("reply_batch", list(texts), target_lang, spicy))
+        if self._fail:
+            raise self._fail
+        return [
+            self._out if self._out is not None else f"[{target_lang}]{t}" for t in texts
+        ]
+
 
 def test_text_translator_ui_assembly(qapp, tmp_home):
     """纯文本翻译器：双语输入区/结果区齐备，且屏幕实时翻译控件仍未接回。"""
@@ -212,8 +221,9 @@ def test_reply_click_copies_and_uses_spicy(qapp, tmp_home):
     win._out_zh.setPlainText("你好")
     win._btn_reply.click()
     _wait_flag(qapp, lambda: win._busy)
-    assert fake.calls and fake.calls[0][0] == "reply", fake.calls
-    assert fake.calls[0][1] == "你好"
+    # 回话已改成一次批量请求（单行也走同一入口，client 内部退化），替身记的是 reply_batch
+    assert fake.calls and fake.calls[0][0] == "reply_batch", fake.calls
+    assert fake.calls[0][1] == ["你好"]
     assert fake.calls[0][2] == win._reply_target.currentText()
     assert fake.calls[0][3] is True, "开启嘴臭模式时应以 spicy=True 调用"
     assert win._result_en.toPlainText() == "[English]你好"

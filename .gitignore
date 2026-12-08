@@ -3,6 +3,9 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+# pytest 的 tmp_path 基线目录：跑测试会在仓库根留一堆 test_xxx0/…current，别误提交
+.pytest_tmp/
+.tmp_run/
 build/
 dist/
 data/

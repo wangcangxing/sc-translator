@@ -16,7 +16,6 @@ from PySide6.QtGui import QCloseEvent, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -37,12 +36,40 @@ from ..i18n import t
 from ..paths import logs_dir
 from ..settings import PROVIDER_PRESETS
 from ..translate.client import compose_reply_lines
+from .settings_dialog import SettingsDialog
 from .widgets import HotkeyEdit, KeyLine, make_card
 
 log = logging.getLogger(__name__)
 
 # 服务商：key 稳定（存设置），显示名走 i18n
 PROVIDERS = list(PROVIDER_PRESETS)
+
+# ---- 设置字段 -> 控件 的声明式同步表（refresh_overlay_controls 遍历用）----
+# 元素：(控件属性名, 设置字段名, 字段缺失时的兜底值)。
+# 兜底值用于"设置文件里还没有这个键"的场景（例如新加的 OCR 预热）。
+# 有非浮窗项（截图/OCR）也在同一张表里：它们同样可能被设置对话框之外的路径改写，
+# 集中同步能保证一处改动、全部控件跟上，不必再手工维护元组。
+_OVERLAY_CHECK_BINDINGS: tuple[tuple[str, str, bool], ...] = (
+    ("_ov_reply", "reply_enabled", False),
+    ("_ov_autocopy", "auto_copy_reply", False),
+    ("_snap_overlay", "snap_show_overlay", False),
+    ("_snap_popup", "snap_show_popup", False),
+    ("_ov_always", "always_show", False),
+    ("_ov_show_original", "show_original", False),
+    ("_ov_click_through", "click_through", False),
+    ("_ov_menu_header", "menu_header", False),
+    ("_snap_write_main", "snap_write_main", False),
+    ("_ocr_prewarm", "ocr_prewarm", True),
+)
+
+# 旋钮：(控件属性名, 设置字段名, 兜底值)
+_OVERLAY_SPIN_BINDINGS: tuple[tuple[str, str, int], ...] = (
+    ("_ov_auto_hide", "auto_hide_sec", 0),
+    ("_ov_max_entries", "max_entries", 0),
+    ("_ov_font", "font_size", 14),
+    ("_ov_opacity", "opacity", 92),
+    ("_snap_max_lines", "snap_max_lines", 40),
+)
 
 
 def provider_choices() -> list[tuple[str, str]]:
@@ -84,6 +111,7 @@ class MainWindow(QMainWindow):
         # 原则：**控件仍建在 MainWindow 上**（属性名不变 —— refresh_overlay_controls() 与
         # 一批测试都按属性名取控件），只是把它们挂到对话框的布局里；主界面只留"工作流"。
         self._settings_dialog = self._make_settings_dialog()
+        self._set_lay = self._settings_dialog.lay
         self._sec_api = self._settings_section("set.api")
         self._sec_glossary = self._settings_section("set.glossary")
         self._sec_hotkey = self._settings_section("set.hotkey")
@@ -444,6 +472,12 @@ class MainWindow(QMainWindow):
         self._ocr_vision.setToolTip(t("chk.ocr_vision.tip"))
         self._ocr_vision.toggled.connect(self._on_ocr_vision_toggled)
         crow.addWidget(self._ocr_vision)
+        # 启动后是否在后台预热 OCR 引擎（默认开：第一次按热键不用等模型冷启动；
+        # 关掉可省 ~90MB 常驻内存）。开关只控制启动时的排程，不重建引擎。
+        self._ocr_prewarm = QCheckBox(t("set.ocr.prewarm"))
+        self._ocr_prewarm.setChecked(bool(getattr(s, "ocr_prewarm", True)))
+        self._ocr_prewarm.toggled.connect(self._on_ocr_prewarm_toggled)
+        crow.addWidget(self._ocr_prewarm)
         self._ocr_gpu.setEnabled(not bool(s.ocr_vision))   # 读图模式下 GPU 无意义
         crow.addStretch(1)
         self._sec_ocr.addLayout(crow)
@@ -556,48 +590,18 @@ class MainWindow(QMainWindow):
         self._refresh_snap_state()
 
     # ---------------- 设置对话框 ----------------
-    def _make_settings_dialog(self) -> QDialog:
+    def _make_settings_dialog(self) -> SettingsDialog:
         """构建"配好就不动"的设置对话框（右上角齿轮打开，模态）。
 
-        为什么把所有控件仍建在 MainWindow 上：``refresh_overlay_controls()`` 按属性名
-        同步 8 个勾选 + 5 个旋钮，一批测试也按属性名取控件（`win._ov_*` / `win._snap_*`
-        / `win._ocr_gpu` …）。只把它们的**父布局**换成对话框里的布局，就能在不动业务
-        逻辑、不改测试的前提下把主界面瘦下来。
+        骨架在 ``ui/settings_dialog.py``；控件仍建在 MainWindow 上（属性名不变 ——
+        ``refresh_overlay_controls()`` 与一批测试都按属性名取控件），只把它们的
+        **父布局**换成对话框里的布局。
         """
-        dlg = QDialog(self)
-        dlg.setWindowTitle(t("set.title"))
-        dlg.setModal(True)
-        outer = QVBoxLayout(dlg)
-        outer.setContentsMargins(10, 10, 10, 10)
-        outer.setSpacing(8)
-        scroll = QScrollArea(dlg)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        host = QWidget()
-        self._set_lay = QVBoxLayout(host)
-        self._set_lay.setContentsMargins(4, 4, 4, 4)
-        self._set_lay.setSpacing(12)
-        scroll.setWidget(host)
-        outer.addWidget(scroll, 1)
-        brow = QHBoxLayout()
-        brow.addStretch(1)
-        btn_close = QPushButton(t("set.close"))
-        btn_close.clicked.connect(dlg.accept)
-        brow.addWidget(btn_close)
-        outer.addLayout(brow)
-        dlg.resize(780, 800)
-        return dlg
+        return SettingsDialog(self)
 
     def _settings_section(self, title_key: str) -> QVBoxLayout:
         """在设置对话框里开一个带标题的小节，返回可往里加控件的布局。"""
-        box = QVBoxLayout()
-        box.setSpacing(6)
-        head = QLabel(t(title_key))
-        head.setStyleSheet("font-weight:600;")
-        box.addWidget(head)
-        self._set_lay.addLayout(box)
-        return box
+        return self._settings_dialog.section(title_key)
 
     def _open_settings(self) -> None:
         """打开设置对话框（模态；关闭后设置已即时生效并落盘）。"""
@@ -783,6 +787,13 @@ class MainWindow(QMainWindow):
         s.save()
         self._ocr_gpu.setEnabled(not on)      # 读图模式下本地 OCR 不参与，GPU 开关无意义
         self._set_status(t("status.vision_on") if on else t("status.vision_off"))
+
+    def _on_ocr_prewarm_toggled(self, on: bool) -> None:
+        """OCR 预热开关：只落盘（启动时按它决定要不要在后台预热引擎）。"""
+        s = self.app.settings
+        s.ocr_prewarm = bool(on)
+        s.save()
+        self._set_status(t("status.done"))
 
     # ---- 热键录入 ----
     def _begin_hotkey_edit(self) -> None:
@@ -1502,9 +1513,11 @@ class MainWindow(QMainWindow):
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
 
         def work():
+            # 多行只发一次 API：逐条 translate_reply 会把同样的系统提示词重复发 N 遍
             return "\n".join(
-                client.translate_reply(ln, target, spicy=bool(self.app.settings.spicy_mode))
-                for ln in lines
+                client.translate_reply_batch(
+                    lines, target, spicy=bool(self.app.settings.spicy_mode)
+                )
             )
 
         def post(ok, val):
@@ -1600,36 +1613,27 @@ class MainWindow(QMainWindow):
     def refresh_overlay_controls(self) -> None:
         """浮窗侧改了状态（嘴臭/固定/穿透）→ 回同步主窗口控件，并刷新浮窗文案与主题。
 
-        旧版这里是空桩（浮窗已下线）；现在由 OverlayWindow 在设置变更后回调。
+        同步规则集中在模块级 ``_OVERLAY_CHECK_BINDINGS`` / ``_OVERLAY_SPIN_BINDINGS``
+        两张表里，这里只做遍历：加一个可由外部改写的设置项，就加一行表项。
         """
         s = self.app.settings
         blk = self._spicy.blockSignals(True)
         self._spicy.setChecked(bool(s.spicy_mode))
         self._spicy.blockSignals(blk)
-        for box, value in (
-            (getattr(self, "_ov_reply", None), bool(s.reply_enabled)),
-            (getattr(self, "_ov_autocopy", None), bool(s.auto_copy_reply)),
-            (getattr(self, "_snap_overlay", None), bool(s.snap_show_overlay)),
-            (getattr(self, "_snap_popup", None), bool(s.snap_show_popup)),
-            (getattr(self, "_ov_always", None), bool(s.always_show)),
-            (getattr(self, "_ov_show_original", None), bool(s.show_original)),
-            (getattr(self, "_ov_click_through", None), bool(s.click_through)),
-            (getattr(self, "_ov_menu_header", None), bool(getattr(s, "menu_header", False))),
-            (getattr(self, "_snap_write_main", None), bool(s.snap_write_main)),
-        ):
+        for attr, field, default in _OVERLAY_CHECK_BINDINGS:
+            box = getattr(self, attr, None)
             if box is None:
                 continue
             blk = box.blockSignals(True)
-            box.setChecked(value)
+            box.setChecked(bool(getattr(s, field, default)))
             box.blockSignals(blk)
-        for spin, value in (
-            (getattr(self, "_ov_auto_hide", None), int(s.auto_hide_sec or 0)),
-            (getattr(self, "_ov_max_entries", None), int(s.max_entries or 0)),
-            (getattr(self, "_ov_font", None), int(s.font_size or 14)),
-            (getattr(self, "_ov_opacity", None), int(s.opacity or 92)),
-            (getattr(self, "_snap_max_lines", None), int(s.snap_max_lines or 40)),
-        ):
-            if spin is None or spin.value() == value:
+        for attr, field, default in _OVERLAY_SPIN_BINDINGS:
+            spin = getattr(self, attr, None)
+            if spin is None:
+                continue
+            # 先比较再写：setValue 相等时 Qt 不抛信号，但显式比较能省掉无谓的 block/unblock
+            value = int(getattr(s, field, default) or default)
+            if spin.value() == value:
                 continue
             blk = spin.blockSignals(True)
             spin.setValue(value)

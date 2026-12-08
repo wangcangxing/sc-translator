@@ -42,7 +42,7 @@ SCTranslator\
 4. **回话**：把中文写到右侧、选目标语言 → 点 **翻译并复制** → 译文自动进剪贴板，回游戏 Ctrl+V
 5. 可选：**输出勾选**（回话区「中文码」/「译文」两个复选框）——按需选择中译中、中译英，或两者同时（双行）
 6. 可选：勾选/取消 **嘴臭模式**，即刻切换后续译文使用的提示词
-7. 可选：顶栏右下角 **界面语言** 下拉框切换 简体中文 / 繁體中文 / English（立即生效，记入 `data\settings.json`）
+7. 可选：**⚙ 设置 → 界面语言** 下拉框切换 简体中文 / 繁體中文 / English（立即生效，记入 `data\settings.json`）
 8. 可选：**截图翻译**——按 **F10** 框选一次游戏里的文字区域，之后按 **Shift+F9** 即可"抓一次 → 识别 → 翻译"，
    结果同时进三处：① 鼠标旁的快看浮窗（8 秒淡出，可固定/复制）② **常驻译文浮窗**（累积历史）③ 主窗口结果区
 
@@ -58,9 +58,10 @@ SCTranslator\
 
 - **识别**：本地 RapidOCR（PaddleOCR onnx 模型随包分发，离线可用，不联网、不花钱）
 - **翻译**：走你配置的 API，与文字翻译共用术语表/缓存（`Stanton System` → 斯坦顿星系、`Pyro` → 派罗星系）
-- **耗时**：启动约 3 秒会**后台预热** OCR 模型（v0.4.10），所以第一次按热键也不必再等模型加载（预热耗时约 0.4~0.5 s，常驻内存 +约 75 MB）；此后每次约 **2-6 秒**（OCR 0.3-0.5 s + 翻译 1-2 s）
+- **耗时**：启动约 3 秒会**后台预热** OCR 模型（v0.4.10，编译/资源就绪后异步加载），所以第一次按热键也不必再等模型加载（预热耗时约 0.4~0.5 s，预热后模型常驻内存约 +90 MB）；此后每次约 **2-6 秒**（OCR 0.3-0.5 s + 翻译 1-2 s）
+  不想付这 90 MB：设置里取消勾选「**启动后预热 OCR（常驻内存约 +90MB）**」，OCR 就回到**懒加载**——不按热键完全不加载、不占内存，代价是第一次按热键要多等一次模型加载
 - **设置**（v0.4.9）：右上角「**⚙ 设置**」打开对话框——服务商/API Key/模型、SC 术语表、截图热键、OCR 加速与读图、结果显示位置、译文浮窗、界面语言与日志都在里面；主界面只留翻译与截图触发
-- **更快**（v0.4.9）：OCR 检测尺寸按框选大小优化（实测 **−38%**）；同一画面重复按键直接复用上次结果（**0.005 s**）；不再每按一次热键就重新探测 `/models` 并重建连接（省 **2~4.5 s**）；识别一结束**先显示原文**，译文回来原地替换
+- **更快**（v0.4.9）：OCR 检测尺寸按框选大小优化（实测 **−38%**）；同一画面重复按键直接复用上次结果（**0.005 s**）；API 前缀在进程内缓存（省 **2~4.5 s** 的前缀探测），后台工作线程常驻复用连接；识别一结束**先显示原文**，译文回来原地替换
 - **GPU 加速（DirectML）**（设置里可切）：实测 OCR **0.48 s → 0.09 s（约 5 倍）**，固定占用约 200 MB 显存且不随次数增长，关掉即释放；打包版**已内置**运行时，源码运行需 `pip install --force-reinstall --no-deps onnxruntime-directml`
 - **模型直接读图**（可选，设置里可切）：把框选的小图**直接交给多模态模型**（如 `deepseek-flash`）一次完成识别+翻译，**不吃本机 CPU/显存**；代价是**截图会上传服务商**、按图片 token 计费（官方上限 1024/张）
 - **浮窗**：出现在鼠标旁、避开屏幕边缘，8 秒后自动淡出（可设置/可固定）；鼠标移入暂停倒计时；
@@ -84,13 +85,14 @@ SCTranslator\
 - **前提**：星际公民请用**窗口化/无边框**运行；独占全屏的 DX 画面可能抓不到（程序会在状态栏说明）
 
 > 体积说明：OCR 需要 `onnxruntime + opencv + rapidocr` 与模型文件，整包因此从 120 MB 涨到约 **330 MB**
-> （zip 约 150 MB）。它们是**懒加载**的：不按热键不加载、不常驻。想回到精简包，见 `SCTranslator.spec`
+> （zip 约 150 MB）。它们默认**在启动后几秒内预热并常驻**（模型约 +90 MB，见上文「耗时」），
+> 取消勾选「启动后预热 OCR」即回到**懒加载**——不按热键不加载、不常驻。想回到精简包，见 `SCTranslator.spec`
 > 顶部注释（把 OCR 相关项重新排除即可，代价是截图翻译不可用）。
 
 ## 功能一览
 
 - 双向翻译：外文 → 中文；中文 → English / Japanese / Korean（自动复制）
-- **界面三语切换**：顶栏下拉框随时切换 **简体中文 / 繁體中文 / English**，立即生效并记忆
+- **界面三语切换**：**⚙ 设置 → 界面语言** 随时切换 **简体中文 / 繁體中文 / English**，立即生效并记忆
 - **输出勾选**：中译中（`[zh] @中文码`）/ 中译英 / 两者同时（双行 `[en] 译文`），回话区与游戏码卡片各一组
 - **游戏聊天码**：中文 ↔ 游戏内 `@码`（`你好吗` → `[zh] @IH@E8@AP`），让游戏聊天里也能发中文
 - 术语表预替换：8700+ 条官方中英对照（地名 / 载具 / 物品 / 组织），可自行增删
@@ -145,7 +147,7 @@ SCTranslator\
 
 ## 界面语言（简中 / 繁中 / English）
 
-顶栏右下角的下拉框即可切换，**立即重建界面生效**，无需重启；选择写入 `data\settings.json` 的 `ui_language`。
+在 **⚙ 设置 → 界面语言** 的下拉框切换，**立即重建界面生效**，无需重启；选择写入 `data\settings.json` 的 `ui_language`。
 
 - 文案表在 `sc_translator/i18n.py`：**一条 key 一行三语**（元组），结构上保证不会漏翻；
   `tests/test_i18n.py` 会检查三语齐全、英文不含中文、繁中确实不同于简中
@@ -201,15 +203,15 @@ python -m venv .venv
 # 双击 build.bat，或：
 .\.venv\Scripts\python.exe -m pip install --upgrade pyinstaller
 .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean SCTranslator.spec
-# 产物：dist\SCTranslator\SCTranslator.exe（onedir，约 120 MB，含 Qt）
+# 产物：dist\SCTranslator\SCTranslator.exe（onedir：exe 本体 7 MB，含 Qt 运行时与 OCR 运行库的整目录约 330 MB）
 ```
 
 打包包含：PySide6(Core/Gui/Widgets) + requests（文字翻译）+ rapidocr/onnxruntime/opencv（按需截图翻译）。
-OCR 栈是**懒加载**的，不进启动路径，因此冷启动仍是约 1 秒、常驻内存也不含模型；
+OCR 栈**不进启动导入路径**，因此冷启动仍是约 1 秒；模型在启动后几秒由后台线程预热并常驻（约 +90 MB，可在设置里关掉以回到懒加载）；
 tests/test_packaging.py 会守住这条底线：启动导入图里一旦出现重型依赖，测试直接失败。
 
 发布到 GitHub：双击 `publish.bat`（配置 origin → 推送 `main` → 复制发行说明到剪贴板并打开 Release 页面），
-再把 `dist\SCTranslator-v0.4.5-win64.zip` 拖进 Release 附件区即可。
+再把 `dist\SCTranslator-v<版本号>-win64.zip` 拖进 Release 附件区即可（版本号随 `sc_translator/__init__.py` 的 `__version__` 走，当前 0.4.13）。
 
 ## 配置与数据
 
@@ -248,7 +250,7 @@ tests/test_packaging.py 会守住这条底线：启动导入图里一旦出现�
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt pytest
-.\.venv\Scripts\python.exe -m pytest tests -q        # 198 passed, 1 skipped
+.\.venv\Scripts\python.exe -m pytest tests -q        # 全部通过（321 passed, 1 skipped）
 ```
 
 ```text

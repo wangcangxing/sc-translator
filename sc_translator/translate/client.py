@@ -42,6 +42,17 @@ def compose_reply_lines(code_line: str, translation: str, target: str) -> str:
     """
     return f"{code_line}\n[{LANG_MARKS.get(target, 'en')}] {translation}"
 
+
+def _reply_target(target_lang: str) -> str:
+    """回话目标语言的**唯一出处**：只认 English/Japanese/Korean，其它原样透传。
+
+    单行 ``translate_reply`` 与批量 ``translate_reply_batch`` 共用，避免两条路径的
+    提示词里语言名不一致。
+    """
+    return {"English": "English", "Japanese": "Japanese", "Korean": "Korean"}.get(
+        target_lang, target_lang
+    )
+
 # 翻译提示词来自 prompts/*.md（可编辑；缺失时回退内置默认）
 
 _RETRY_STATUS = {429, 500, 502, 503, 504, 529}
@@ -56,6 +67,21 @@ _CHAT_KEEP_TMPL = (
 _NUMBERED_TMPL = (
     "\n批量翻译：把上面的 N 行逐行翻译成{target}。"
     "必须按顺序每行只输出一个译文，行首带原编号如 “3. 译文”，不要输出编号之外的任何文字或解释。"
+)
+
+#: 回话（聊天发送）批量版的输出契约：玩家会把结果直接贴进游戏，所以既要求编号对齐，
+#: 又要求一行一条、不要解释——多说一句就成了"发错频道"。
+_REPLY_NUMBERED_TMPL = (
+    "\n批量回话：把上面的 N 行逐行翻译成{target}。"
+    "必须按顺序每行只输出一个译文，行首带原编号如 “3. 译文”，"
+    "不要输出编号之外的任何文字、解释或多行空行。"
+)
+
+#: 嘴臭风格附加说明（``translate_reply`` 与 ``translate_reply_batch`` 共用**同一段**，
+#: 抽成常量避免两份漂移——两条路径的语气必须一致）。
+_REPLY_SPICY_TMPL = (
+    "\n风格要求（嘴臭模式已开启）：用{target}翻成嘴臭版——嘲讽挑衅的竞技垃圾话(trash talk)语气，"
+    "可用 ggez/noob/1v1 me/back to lobby 之类说法，但禁止真正脏话辱骂、人身攻击与歧视内容。"
 )
 
 #: 方案 C：让多模态模型直接读图（识别 + 翻译一次完成）。输出契约刻意写死，
@@ -135,11 +161,14 @@ _NO_THINKING_LOCK = threading.Lock()
 
 
 def shared_session() -> requests.Session:
-    """按线程共享 Session：保持 TCP/TLS 长连接，省掉每次热键的握手。
+    """按线程共享 Session：保持 TCP/TLS 长连接，只付一次握手。
 
-    requests.Session 非线程安全（可变 headers/cookies/状态），截图翻译线程与
-    回话线程若共用一个实例会互相污染。改为 thread-local：同一线程内新建客户端
-    仍复用同一连接（保留原来的握手收益），跨线程则各用各的 Session。
+    requests.Session 非线程安全（可变 headers/cookies/状态），所以**不能**进程级共享
+    （那会把并发请求串行化），改为 thread-local。
+
+    thread-local 之所以真能复用连接：上层 ``AppController.run_in_thread`` 把任务投给
+    **固定线程池**，工作线程会被反复复用，于是每个 worker 的 Session 长期存活，
+    同一线程上后续的客户端实例继续走同一条长连接；跨线程则各用各的 Session 实例。
     """
     session = getattr(_SESSION_LOCAL, "session", None)
     if session is None:
@@ -522,19 +551,28 @@ class OpenAiCompatClient:
             raise
 
         parsed: dict[int, str] = {}
+        nums: list[int] = []
         for ln in raw.splitlines():
-            m = re.match(r"^\s*(\d+)\s*[.、:：]\s*(.+)$", ln.strip())
+            m = re.match(r"^\s*(\d+)\s*[.、:：)）]\s*(.+)$", ln.strip())
             if m:
-                parsed[int(m.group(1))] = m.group(2).strip().strip('"').strip("“”‘’")
-        # 校验：模型必须不多不少、按 1..N 各答一次。漏答/重排号/重复号会让
-        # parsed.get(idx) 静默对错行，所以只要编号集合不等于 1..N 就整批作废、
-        # 回退逐条 translate_line（逐条路径本身带缓存，代价可控）。
+                n = int(m.group(1))
+                nums.append(n)
+                parsed[n] = m.group(2).strip().strip('"').strip("“”‘’")
+        # 校验分两级：
+        # 1) **重复编号**（同一号答了两次）或**越界编号**（<1 或 >N）→ 编号到行的映射不可信，
+        #    整批作废、全部逐条兜底（宁可慢一点，也不静默把译文对错行）；
+        # 2) **仅缺失部分编号**（编号唯一且都在 1..N 内）→ 已答的行直接采用，只对缺失行
+        #    逐条兜底（_fallback_line 走单行翻译，自带缓存），不必整批重翻。
         n_todo = len(todo_idx)
         expected_nums = set(range(1, n_todo + 1))
-        if set(parsed) != expected_nums or len(parsed) != n_todo:
-            log.warning("批译编号不完整/重排（期望 1..%d，实得 %s），整批回退逐条翻译",
-                        n_todo, sorted(parsed))
+        untrusted = len(set(nums)) != len(nums) or any(n < 1 or n > n_todo for n in nums)
+        if untrusted:
+            log.warning("批译编号重复/越界（期望 1..%d，实得 %s），整批回退逐条翻译",
+                        n_todo, nums)
             parsed = {}
+        elif set(parsed) != expected_nums:
+            log.warning("批译缺失 %d 行（期望 1..%d，实得 %s），仅对缺失行逐条兜底",
+                        n_todo - len(parsed), n_todo, sorted(parsed))
 
         def _fallback_line(i: int) -> str:
             """逐条兜底：单条网络失败不影响其它已成功行，失败行保留原文。"""
@@ -604,15 +642,10 @@ class OpenAiCompatClient:
         text = (text or "").strip()
         if not text:
             return ""
-        target = {"English": "English", "Japanese": "Japanese", "Korean": "Korean"}.get(target_lang, target_lang)
+        target = _reply_target(target_lang)
         system = prompt_files.fill(prompt_files.reply_prompt(), target=target)
         if spicy:
-            system += (
-                "\n风格要求（嘴臭模式已开启）：用" + target
-                + "翻成嘴臭版——嘲讽挑衅的竞技垃圾话(trash talk)语气，"
-                "可用 ggez/noob/1v1 me/back to lobby 之类说法，"
-                "但禁止真正脏话辱骂、人身攻击与歧视内容。"
-            )
+            system += prompt_files.fill(_REPLY_SPICY_TMPL, target=target)
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": text},
@@ -626,3 +659,79 @@ class OpenAiCompatClient:
             raise
         exchange_log.record("reply", model, text, out=out, style=style)
         return out
+
+    def translate_reply_batch(self, texts: list[str], target_lang: str = "English",
+                              spicy: bool = False) -> list[str]:
+        """一次 API 调用翻译多条"回话"（编号行），返回与输入等长且对齐的列表。
+
+        - 空行/全空输入：返回等长列表（空串对应空串），**不发请求**；
+        - 有效行 ≤1：直接走 ``translate_reply`` 单行路径（不值得多带一段批量提示词）；
+        - 编号缺失：只对缺失行回退 ``translate_reply``；兜底也失败的行保留原文并记 error；
+        - 编号重复/越界：视为整批不可信，全部逐条兜底（不静默对错行）。
+        """
+        texts = [(t or "").strip() for t in texts]
+        if not texts:
+            return []
+        todo = [i for i, t in enumerate(texts) if t]
+        if len(todo) <= 1:
+            # 单行（或只有一行非空）：单行路径更省、更稳
+            return [self.translate_reply(t, target_lang=target_lang, spicy=spicy) for t in texts]
+
+        target = _reply_target(target_lang)
+        model = self.opts.model or DEFAULT_MODEL
+        style = "spicy" if spicy else "normal"
+        lines = [texts[i] for i in todo]
+        numbered = "\n".join(f"{k + 1}. {t}" for k, t in enumerate(lines))
+        system = prompt_files.fill(prompt_files.reply_prompt(), target=target)
+        if spicy:
+            system += prompt_files.fill(_REPLY_SPICY_TMPL, target=target)
+        system += prompt_files.fill(_REPLY_NUMBERED_TMPL, target=target)
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": numbered},
+        ]
+        max_tokens = min(4096, 256 + int(sum(min(700, len(t) * 3) for t in lines)))
+        try:
+            raw = self._chat(messages, temperature=0.4, max_tokens=max_tokens)
+        except ApiError as exc:
+            for i in todo:
+                exchange_log.record("reply", model, texts[i], error=str(exc), style=style)
+            raise
+
+        parsed: dict[int, str] = {}
+        nums: list[int] = []
+        for ln in raw.splitlines():
+            m = re.match(r"^\s*(\d+)\s*[.、:：)）]\s*(.+)$", ln.strip())
+            if m:
+                n = int(m.group(1))
+                nums.append(n)
+                parsed[n] = m.group(2).strip().strip('"').strip("“”‘’")
+        n_todo = len(todo)
+        expected_nums = set(range(1, n_todo + 1))
+        untrusted = len(set(nums)) != len(nums) or any(n < 1 or n > n_todo for n in nums)
+        if untrusted:
+            log.warning("回话批译编号重复/越界（期望 1..%d，实得 %s），整批回退逐条翻译",
+                        n_todo, nums)
+            parsed = {}
+        elif set(parsed) != expected_nums:
+            log.warning("回话批译缺失 %d 行（期望 1..%d，实得 %s），仅对缺失行逐条兜底",
+                        n_todo - len(parsed), n_todo, sorted(parsed))
+
+        def _fallback_line(i: int) -> str:
+            """逐条兜底：失败的那行保留原文（另在 exchange_log 记 error），不连累其它行。"""
+            try:
+                return self.translate_reply(texts[i], target_lang=target_lang, spicy=spicy)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("回话批译逐条兜底失败，保留原文：%s", exc)
+                exchange_log.record("reply", model, texts[i], error=str(exc), style=style)
+                return texts[i]
+
+        results: list[str] = ["" for _ in texts]
+        for idx, i in enumerate(todo, start=1):
+            out = parsed.get(idx)
+            if out is None:
+                out = _fallback_line(i)
+            else:
+                exchange_log.record("reply", model, texts[i], out=out, style=style)
+            results[i] = out
+        return results

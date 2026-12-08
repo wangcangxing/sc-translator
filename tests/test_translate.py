@@ -315,6 +315,67 @@ def test_batch_translation_numbered_parsing():
     assert len(srv.completions) == 1  # 只发了一次请求
 
 
+class _BatchThenSingleServer(FakeServer):
+    """第一次（批量）请求返回给定内容，之后每次逐条兜底请求正常返回。"""
+
+    def __init__(self, batch_body: str, **kw):
+        super().__init__(**kw)
+        self.batch_body = batch_body
+
+    def handle_post(self, url, payload=None, headers=None):
+        if not url.endswith(self.prefix + "/chat/completions"):
+            return FakeResponse(404, {})
+        self.completions.append(payload)
+        if len(self.completions) == 1:
+            return FakeResponse(200, {"choices": [{"message": {"content": self.batch_body}}]})
+        text = payload["messages"][-1]["content"]
+        return FakeResponse(200, {"choices": [{"message": {"content": "单:" + text}}]})
+
+
+def test_batch_missing_one_line_falls_back_only_that_line():
+    """只缺 1 行：采用已答的行，只有缺失行走逐条兜底（旧实现整批重翻）。"""
+    srv = _BatchThenSingleServer("2. B 译文", prefix="")
+    c = _client(srv)
+    calls: list[str] = []
+    real = c.translate_line
+
+    def counting(text, *a, **kw):
+        calls.append(text)
+        return real(text, *a, **kw)
+
+    c.translate_line = counting
+    out = c.translate_lines_batch(["alpha line", "beta line"], "en", "zh-CN")
+    assert out == ["单:alpha line", "B 译文"]
+    assert calls == ["alpha line"], "只该兜底缺失的那一行"
+    assert len(srv.completions) == 2, "1 次批量 + 1 次单行兜底"
+
+
+def test_batch_duplicate_numbers_still_fall_back_whole_batch():
+    """重复编号会让"编号→行"映射不可信：整批逐条兜底（宁可慢，不静默对错行）。"""
+    srv = _BatchThenSingleServer("1. A 译文\n1. A 又答一遍\n2. B 译文", prefix="")
+    c = _client(srv)
+    calls: list[str] = []
+    real = c.translate_line
+
+    def counting(text, *a, **kw):
+        calls.append(text)
+        return real(text, *a, **kw)
+
+    c.translate_line = counting
+    out = c.translate_lines_batch(["alpha line", "beta line"], "en", "zh-CN")
+    assert out == ["单:alpha line", "单:beta line"]
+    assert calls == ["alpha line", "beta line"]
+
+
+def test_batch_out_of_range_number_falls_back_whole_batch():
+    """越界编号（>N）同样不可信：不能把它的译文塞进任何一行。"""
+    srv = _BatchThenSingleServer("1. A 译文\n5. 越界译文", prefix="")
+    c = _client(srv)
+    out = c.translate_lines_batch(["alpha line", "beta line"], "en", "zh-CN")
+    assert "越界" not in "".join(out)
+    assert out == ["单:alpha line", "单:beta line"]
+
+
 def test_chat_batch_sends_untouched_player_name(tmp_home):
     """聊天批译：送给模型的文本里，玩家名必须原样保留（术语表只换正文）。
 
@@ -382,6 +443,83 @@ def test_reply_exchange_log_style_reflects_spicy(tmp_home):
     content = (tmp_home / "logs" / "exchange.log").read_text(encoding="utf-8")
     assert "style=spicy" in content
     assert "style=normal" in content
+
+
+class _ReplyBatchServer(FakeServer):
+    """回话批量：一次请求返回编号行（混用 . 、 : ) 四种分隔符）。"""
+
+    def __init__(self, body="1、gg\n2) well played\n3: nice", **kw):
+        super().__init__(**kw)
+        self.body = body
+
+    def handle_post(self, url, payload=None, headers=None):
+        if not url.endswith(self.prefix + "/chat/completions"):
+            return FakeResponse(404, {})
+        self.completions.append(payload)
+        if len(self.completions) == 1:
+            return FakeResponse(200, {"choices": [{"message": {"content": self.body}}]})
+        text = payload["messages"][-1]["content"]
+        return FakeResponse(200, {"choices": [{"message": {"content": "单:" + text}}]})
+
+
+def test_reply_batch_one_request_aligned():
+    """多行回话只发一次请求，结果按编号对齐（不串行）。"""
+    srv = _ReplyBatchServer(prefix="")
+    c = _client(srv)
+    out = c.translate_reply_batch(["别跑啊", "打得不错", "不错"], "English")
+    assert out == ["gg", "well played", "nice"]
+    assert len(srv.completions) == 1
+    assert "批量" in srv.completions[0]["messages"][0]["content"]
+
+
+def test_reply_batch_empty_inputs_make_no_request():
+    """空行/全空：返回等长列表，一个请求都不发。"""
+    srv = FakeServer(prefix="")
+    c = _client(srv)
+    assert c.translate_reply_batch([]) == []
+    assert c.translate_reply_batch(["", "   "]) == ["", ""]
+    assert srv.completions == []
+
+
+def test_reply_batch_single_line_uses_single_path():
+    """只有一行时不值得批量：走单行路径，不带批量提示词。"""
+    srv = FakeServer(prefix="")
+    c = _client(srv)
+    out = c.translate_reply_batch(["别跑啊"], "English")
+    assert len(out) == 1 and out[0]
+    assert len(srv.completions) == 1
+    assert "批量" not in srv.completions[0]["messages"][0]["content"]
+
+
+def test_reply_batch_missing_line_falls_back_only_that_line():
+    srv = _ReplyBatchServer(body="2. well played", prefix="")
+    c = _client(srv)
+    calls: list[str] = []
+    real = c.translate_reply
+
+    def counting(text, *a, **kw):
+        calls.append(text)
+        return real(text, *a, **kw)
+
+    c.translate_reply = counting
+    out = c.translate_reply_batch(["别跑啊", "打得不错"], "English")
+    assert out == ["单:别跑啊", "well played"]
+    assert calls == ["别跑啊"], "只兜底缺失的那一行"
+
+
+def test_reply_batch_spicy_prompt_matches_single_path():
+    """批量版的 system 提示词必须以单行版开头（嘴臭附加说明只有一份，别漂移）。"""
+    srv1 = FakeServer(prefix="")
+    c1 = _client(srv1)
+    c1.translate_reply("别跑", "English", spicy=True)
+    single_sys = srv1.completions[0]["messages"][0]["content"]
+
+    srv2 = _ReplyBatchServer(prefix="")
+    c2 = _client(srv2)
+    c2.translate_reply_batch(["别跑", "再来一盘"], "English", spicy=True)
+    batch_sys = srv2.completions[0]["messages"][0]["content"]
+    assert batch_sys.startswith(single_sys), "批量版与单行版的回话提示词不一致"
+    assert "嘴臭" in batch_sys and "垃圾话" in batch_sys
 
 
 def test_retry_on_429_then_success():

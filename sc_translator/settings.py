@@ -85,6 +85,7 @@ class Settings:
     snap_max_lines: int = 40           # 单次最多翻译行数（误框整屏时防止烧 token）
     ocr_use_gpu: bool = False          # OCR 用 GPU(DirectML) 而非 CPU；需 onnxruntime-directml（实测快 ~5 倍、固定占 ~200MB 显存）
     ocr_vision: bool = False           # 方案C：把框选图直接交给多模态模型（识别+翻译一次完成，跳过本地 OCR；不吃本机 CPU/显存，但截图会离开本机）
+    ocr_prewarm: bool = True           # 启动后延迟预热本地 OCR；关掉可省约 90MB 常驻内存，代价是首次截图多等模型加载
     # ---- 界面 ----
     theme: str = "dark"
     ui_language: str = "zh_CN"         # 界面语言: zh_CN / zh_TW / en

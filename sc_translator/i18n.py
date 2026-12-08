@@ -708,6 +708,11 @@ _T: dict[str, tuple[str, str, str]] = {
     "set.glossary": ("SC 术语表（专名预替换）", "SC 術語表（專名預替換）", "SC glossary (proper-noun pre-replacement)"),
     "set.hotkey": ("截图翻译热键", "截圖翻譯熱鍵", "Screenshot hotkeys"),
     "set.ocr": ("OCR 识别方式与性能", "OCR 識別方式與效能", "OCR engine and performance"),
+    "set.ocr.prewarm": (
+        "启动后预热 OCR（常驻内存约 +90MB）",
+        "啟動後預熱 OCR（常駐記憶體約 +90MB）",
+        "Preload OCR after startup (+~90MB RAM)",
+    ),
     "set.out": ("截图结果去哪里", "截圖結果去哪裡", "Where screenshot results go"),
     "set.overlay": ("译文浮窗", "譯文懸浮框", "Translation overlay"),
     "set.misc": ("界面与日志", "介面與日誌", "Interface and logs"),
